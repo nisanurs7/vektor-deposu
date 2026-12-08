@@ -256,3 +256,6 @@ protoc --go_out=. --go_opt=module=vektordeposu --go-grpc_out=. --go-grpc_opt=mod
 ```
 
 Değişikliğin gerekçesi README'nize yazılmalıdır.
+
+Grup Üyeleri
+1-Sıla Tekeoğlu 24060823
