@@ -260,3 +260,4 @@ Değişikliğin gerekçesi README'nize yazılmalıdır.
 Grup Üyeleri
 1-Sıla Tekeoğlu 24060823
 2-Nisa Nur Sinkaya 24060416
+3-Meryem Kazan 24060397
