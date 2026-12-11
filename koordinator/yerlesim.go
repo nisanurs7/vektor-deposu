@@ -1,11 +1,16 @@
 package koordinator
 
 import (
-	"context" // Context
-	"errors"  // New
-
-	"vektordeposu/vektor" // Sonuc
+	"context"
+	"encoding/binary"
+	"errors"
+	"hash/crc32"
+	"os"
+	"path/filepath"
+	"sync"
+	"vektordeposu/vektor"
 )
+
 
 // Yerlesim, kayıtların hangi düğümlerde saklanacağına karar veren ve kayıtları
 // o düğümlerden geri toplayan katmandır. İstemci sunucusu (sunucu.go) yalnızca
@@ -66,17 +71,119 @@ var (
 // Düğümlerin listesi ve onlara gRPC istemcisi kume.go'dadır:
 // kume.CanliUyeler(), kume.Uye(id), kume.Istemci(id).
 
+const shardSayisi = 64
 type ShardYerlesim struct {
 	kume  *Kume
 	kopya int    // R
 	veri  string // katalog.log'un klasörü
+	mu    sync.RWMutex
+	katalog map[uint64][]uint32
+	islemde map[uint64]bool
+	katalogDosya *os.File
 	// TODO: katalog, shard haritası, kilitler...
 }
 
 // YeniShardYerlesim, katalogu diskten yükleyip yerleşimi hazırlamaktadır.
 func YeniShardYerlesim(kume *Kume, kopya int, veri string) (*ShardYerlesim, error) {
+	if kopya < 1{
+		kopya = 1
+	}
+	if err := os.MkdirAll(veri, 0755); err != nil {
+		return nil, err
+	}
+	yol := filepath.Join(veri, "katalog.log")
+	dosya, err := os.OpenFile(yol, os.O_RDWR|os.O_CREATE, 0644)
+	if err != nil {
+		return nil, err
+	}
+	y := &ShardYerlesim{
+		kume: kume,
+		kopya: kopya,
+		veri: veri,
+		katalog: make(map[uint64][]uint32),
+		islemde: make(map[uint64]bool),
+		katalogDosya: dosya,
+	}
+	if err := y.katalogYukle(); err != nil {
+		dosya.Close()
+		return nil, err
+	}
+	return y, nil
 	// TODO
-	return nil, ErrYapilmadi
+}
+
+func (y *ShardYerlesim) katalogYukle() error {
+	info, err := y.katalogDosya.Stat()
+	if err != nil {
+		return err
+	}
+	boyut := info.Size()
+	var ofset int64
+	baslik := make([]byte, 12)
+
+	for ofset < boyut {
+		if ofset + 12 > boyut {
+			break
+		}
+		if _, err := y.katalogDosya.ReadAt(baslik, ofset); err != nil {
+			break
+		}
+		id := binary.LittleEndian.Uint64(baslik[0:8])
+		n := binary.LittleEndian.Uint32(baslik[8:12])
+		govdeBoyut := int64(n*4 + 4)
+
+		if ofset+12+govdeBoyut > boyut {
+			break
+		}
+		govde := make([]byte, govdeBoyut)
+		if _, err := y.katalogDosya.ReadAt(govde, ofset+12); err != nil {
+			break
+		}
+
+		hesap := crc32.NewIEEE()
+		hesap.Write(baslik)
+		hesap.Write(govde[:n*4])
+		beklenenCRC := binary.LittleEndian.Uint32(govde[n*4:])
+		if hesap.Sum32() != beklenenCRC {
+			break
+		}
+
+		dugumler := make([]uint32, n)
+		for i := uint32(0); i < n; i++ {
+			dugumler[i] = binary.LittleEndian.Uint32(govde[i*4 : (i+1)*4])
+		}
+		y.katalog[id] = dugumler
+		ofset += 12 + govdeBoyut
+	}
+
+	if ofset < boyut {
+		if err := y.katalogDosya.Truncate(ofset); err != nil {
+			return err
+		}
+		_ = y.katalogDosya.Sync()
+	}
+	return nil
+	}
+
+func (y *ShardYerlesim) katalogYaz(id uint64, dugumler []uint32) error {
+	n := uint32(len(dugumler))
+	kayit := make([]byte, 12+int(n)*4+4)
+	binary.LittleEndian.PutUint64(kayit[0:8], id)
+	binary.LittleEndian.PutUint32(kayit[8:12], n)
+	for i, dID := range dugumler {
+		binary.LittleEndian.PutUint32(kayit[12+i*4:12+(i+1)*4], dID)
+	}
+	crc := crc32.ChecksumIEEE(kayit[:12+int(n)*4])
+	binary.LittleEndian.PutUint32(kayit[12+int(n)*4:], crc)
+
+	info, err := y.katalogDosya.Stat()
+	if err != nil {
+		return err
+	}
+	if _, err := y.katalogDosya.WriteAt(kayit, info.Size()); err != nil {
+		return err
+	}
+	return y.katalogDosya.Sync()
 }
 
 func (y *ShardYerlesim) Ekle(ctx context.Context, id uint64, metin string, v []byte) error {
