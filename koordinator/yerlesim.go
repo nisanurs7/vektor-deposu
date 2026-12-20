@@ -337,19 +337,19 @@ func (y *ShardYerlesim) Sor(ctx context.Context, v []byte, k int) ([]vektor.Sonu
 		}(u.ID)
 	}
 
-	cevapVeren := 0
+	var cevaplar []*kumepb.AraCevap
+	for i := 0; i < sorgulanan; i++ {
+		if a := <-cevapCh; a != nil {
+			cevaplar = append(cevaplar, a)
+		}
+	}
+	cevapVeren := len(cevaplar)
+
 	gorulmus := make(map[uint64]bool)
 	var hepsi []vektor.Sonuc
 
 	y.mu.RLock()
-	defer y.mu.RUnlock()
-
-	for i := 0; i < sorgulanan; i++ {
-		a := <-cevapCh
-		if a == nil {
-			continue
-		}
-		cevapVeren++
+	for _, a := range cevaplar {
 		for _, s := range a.Sonuclar {
 			if gorulmus[s.Id] {
 				continue
@@ -365,6 +365,7 @@ func (y *ShardYerlesim) Sor(ctx context.Context, v []byte, k int) ([]vektor.Sonu
 			})
 		}
 	}
+	y.mu.RUnlock()
 
 	return vektor.EnIyiK(hepsi, k), cevapVeren, sorgulanan, nil
 }
