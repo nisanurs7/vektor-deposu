@@ -40,11 +40,30 @@ package dugum
 // hash/crc32, sync. Hazır veritabanı kütüphanesi kullanılamaz.
 
 import (
+	"encoding/binary" // Sayıları (uint64, uint32) bayt dizisine little-endian çevirmek için
+	"hash/crc32"      // Metnin bozulup bozulmadığını anlamak için CRC32 kontrol kodu üretmek için
+	"io"              // Dosya sonunu (io.EOF) ve tam okuma yapmayı (io.ReadFull) sağlayan araç
+	"os"              // Dosya açma, klasör oluşturma, boyut değiştirme (Truncate) ve Sync (fsync) için
+	"path/filepath"   // Klasör adı ile dosya adını ("metin.dat") düzgünce birleştirmek için
+	"sync"            // Aynı anda hem Arama hem Kaydetme gelirse çakışmayı önleyen kilit (RWMutex)
+	"syscall"         // mmap ve munmap sistem çağrılarını doğrudan Linux çekirdeğine yapmak için
+	"unsafe"          // mmap'ten gelen []byte verisini kopyalamadan []float32 gibi okumak için
 	"vektordeposu/vektor" // Sonuc
 )
-
+const (
+	metinBaslikBoy = 16   // metin.dat başlığı: 8 bayt (id) + 4 bayt (uzunluk) + 4 bayt (crc32)
+	vektorKayitBoy = 1544 // vektor.dat sabit kayıt boyu: 8 bayt (id) + 1536 bayt (384 float32)
+	vektorBoyut    = 384  // Her vektördeki float32 sayı adedi
+)
 type DiskDepo struct {
-	klasor string
+	klasor  string           // Verilerin durduğu klasörün yolu (metin.dat ve vektor.dat burada)
+	mu      sync.RWMutex     // Aynı anda okuma/yazma çakışmasın diye kilit
+	metinF  *os.File         // Açık olan metin.dat dosyası
+	vektorF *os.File         // Açık olan vektor.dat dosyası
+	ofset   map[uint64]int64 // Hangi id'nin metin.dat'ta kaçıncı bayttan başladığını tutar
+	esleme  []byte           // mmap ile belleğe (RAM'e) eşlenen vektor.dat içeriği
+	vBoyut  int64            // vektor.dat dosyasının o anki geçerli boyutu (bayt cinsinden)
+
 	// TODO: açık dosyalar, id → ofset haritası, mmap edilmiş bölge, kilitler...
 }
 
@@ -52,7 +71,141 @@ type DiskDepo struct {
 // adımlarını uygulamakta ve depoyu kullanıma hazırlamaktadır.
 func AcDiskDepo(klasor string) (*DiskDepo, error) {
 	// TODO
-	return nil, ErrYapilmadi
+	// 1. Klasör yoksa oluştur (0o755: standart okuma/yazma izni)
+	if err := os.MkdirAll(klasor, 0o755); err != nil {
+		return nil, err
+	}
+
+	// 2. Dosyaların tam yolunu birleştir: ornegin "veri/metin.dat"
+	metinYol := filepath.Join(klasor, "metin.dat")
+	vektorYol := filepath.Join(klasor, "vektor.dat")
+
+	// 3. Dosyaları hem okuma hem yazma (O_RDWR) modunda aç, yoksa oluştur (O_CREATE).
+	// DİKKAT: O_TRUNC kullanmıyoruz ki eski verilerimiz silinmesin!
+	metinF, err := os.OpenFile(metinYol, os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	vektorF, err := os.OpenFile(vektorYol, os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		metinF.Close()
+		return nil, err
+	}
+
+	// 4. Boş bir DiskDepo kutusu hazırlayıp açık dosyaları içine koy
+	d := &DiskDepo{
+		klasor:  klasor,
+		metinF:  metinF,
+		vektorF: vektorF,
+		ofset:   make(map[uint64]int64),
+	}
+	// 5. metin.dat dosyasını baştan sona oku ve ofset fihristini kur
+	var mOfset int64            // Şu an dosyada kaçıncı baytta olduğumuzu takip eder
+	var baslik [metinBaslikBoy]byte // 16 baytlık başlığı okumak için küçük bir kova
+
+	for {
+		// Önce 16 baytlık başlığı tam olarak oku (id + uzunluk + crc32)
+		_, err := io.ReadFull(metinF, baslik[:])
+		if err == io.EOF {
+			break // Dosya normal şekilde bitti, döngüden çık
+		}
+		if err != nil {
+			break // Başlık yarım kalmış (elektrik kesilmiş), döngüden çık
+		}
+
+		// Başlıktaki ham baytları gerçek sayılara çevir (little-endian)
+		id := binary.LittleEndian.Uint64(baslik[0:8])          // İlk 8 bayt: id
+		uzunluk := binary.LittleEndian.Uint32(baslik[8:12])    // Sonraki 4 bayt: metin uzunluğu
+		beklenenCRC := binary.LittleEndian.Uint32(baslik[12:16]) // Son 4 bayt: kaydedilen CRC32
+
+		// Metnin kendisini okumak için "uzunluk" kadar boş bir kova aç ve oku
+		metinBayt := make([]byte, uzunluk)
+		if _, err := io.ReadFull(metinF, metinBayt); err != nil {
+			break // Metin yarım kalmış, döngüden çık
+		}
+
+		// Okunan metnin CRC32'sini hesapla; baştakiyle tutmuyorsa kayıt bozuktur!
+		if crc32.ChecksumIEEE(metinBayt) != beklenenCRC {
+			break // Bozuk kayıt, döngüden çık
+		}
+	}
+
+	// Her şey sağlamsa: bu id'nin dosya içindeki başlangıç adresini fihriste yaz
+	d.ofset[id] = mOfset
+	// Sonraki kayıt için yer imini (16 + metin uzunluğu) kadar ileri kaydır
+	mOfset += int64(metinBaslikBoy) + int64(uzunluk)
+	fi, err := metinF.Stat() //Bu metinF dosyasının şu anki bilgilerini (boyutunu vs.) ver" der (arka planda fstat sistem çağrısını yapar).
+	if err != nil {
+		d.Kapat()
+		return nil, err
+	}
+	if fi.Size() != mOfset { //Eğer dosya boyutu, bizim sağlam bulduğumuz mOfset değerine eşit değilse (yani sonda yarım ya da bozuk bir parça varsa)
+		if err := metinF.Truncate(mOfset); err != nil { //ftruncate sistem çağrısıdır
+			d.Kapat()
+			return nil, err
+		}
+		if err := metinF.Sync(); err != nil { //fsync sistem çağrısıdır.Kestiğin bu yeni dosya boyutunu da fiziksel diske kazı.
+			d.Kapat()
+			return nil, err
+		}
+	}
+	vFi, err := vektorF.Stat() //vektor.dat dosyasının bilgilerini (fstat) ister.
+	if err != nil {
+		d.Kapat()
+		return nil, err
+	}
+	vBoy := vFi.Size() //Dosyanın şu anki toplam bayt boyutunu vBoy kutusuna koyar.
+	if kalan := vBoy % vektorKayitBoy; kalan != 0 { //sonda yarım kalmış bir vektör parçası varsa
+		vBoy -= kalan
+		//Dosyayı tam o yeni vBoy noktasından keser ve bu yeni boyutu diske kazır (fsync).
+		if err := vektorF.Truncate(vBoy); err != nil {
+			d.Kapat()
+			return nil, err
+		}
+		if err := vektorF.Sync(); err != nil {
+			d.Kapat()
+			return nil, err
+		}
+	}
+	
+	// 1. vektor.dat içindeki bütün ID'leri küçük bir listeye al
+	vektorIDs := make(map[uint64]bool, vBoy/vektorKayitBoy)
+	var idBuf [8]byte
+	for off := int64(0); off < vBoy; off += vektorKayitBoy {
+		if _, err := vektorF.ReadAt(idBuf[:], off); err != nil {
+			d.Kapat()
+			return nil, err
+		}
+		vektorIDs[binary.LittleEndian.Uint64(idBuf[:])] = true
+	}
+	// metin.dat'ta olup vektor.dat'ta olmayan fazlalık ID varsa fihristten sil
+	for id := range d.ofset {
+		if !vektorIDs[id] {
+			delete(d.ofset, id)
+		}
+	}
+
+	// 2. Yeni yazmalar hep en sona eklensin diye dosya imleçlerini sona al
+	if _, err := metinF.Seek(0, io.SeekEnd); err != nil {
+		d.Kapat()
+		return nil, err
+	}
+	if _, err := vektorF.Seek(0, io.SeekEnd); err != nil {
+		d.Kapat()
+		return nil, err
+	}
+
+	d.vBoyut = vBoy
+
+	// 3. vektor.dat boş değilse mmap ile belleğe (RAM'e) eşle
+	if vBoy > 0 {
+		if err := d.yenidenEsle(); err != nil {
+			d.Kapat()
+			return nil, err
+		}
+	}
+
+	return d, nil
 }
 
 func (d *DiskDepo) Kaydet(id uint64, metin string, v []byte) error {
