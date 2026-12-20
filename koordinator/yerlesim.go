@@ -132,7 +132,7 @@ func (y *ShardYerlesim) katalogYukle() error {
 		}
 		id := binary.LittleEndian.Uint64(baslik[0:8])
 		n := binary.LittleEndian.Uint32(baslik[8:12])
-		govdeBoyut := int64(n*4 + 4)
+		govdeBoyut := int64(n)*4 + 4
 
 		if ofset+12+govdeBoyut > boyut {
 			break
@@ -141,11 +141,12 @@ func (y *ShardYerlesim) katalogYukle() error {
 		if _, err := y.katalogDosya.ReadAt(govde, ofset+12); err != nil {
 			break
 		}
-
+		
+		veriBoyut := int(n) * 4
 		hesap := crc32.NewIEEE()
 		hesap.Write(baslik)
-		hesap.Write(govde[:n*4])
-		beklenenCRC := binary.LittleEndian.Uint32(govde[n*4:])
+		hesap.Write(govde[:veriBoyut])
+		beklenenCRC := binary.LittleEndian.Uint32(govde[veriBoyut:])
 		if hesap.Sum32() != beklenenCRC {
 			break
 		}
