@@ -289,12 +289,16 @@ func (y *ShardYerlesim) Getir(ctx context.Context, id uint64) (string, error) {
 	kopyaListesi := append([]uint32(nil), kopyalar...)
 	y.mu.RUnlock()
 
-	sirali := make([]uint32, 0, len(kopyaListesi))
+	var canlilar, olular []uint32
 	for _, dID := range kopyaListesi {
 		if u, var_ := y.kume.Uye(dID); var_ && u.Canli {
-			sirali = append(sirali, dID)
+			canlilar = append(canlilar, dID)
+		} else {
+			olular = append(olular, dID)
 		}
 	}
+	sirali := append(canlilar, olular...)
+
 	for _, dID := range sirali {
 		c, err := y.kume.Istemci(dID)
 		if err != nil {
