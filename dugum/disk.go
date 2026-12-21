@@ -210,7 +210,59 @@ func AcDiskDepo(klasor string) (*DiskDepo, error) {
 
 func (d *DiskDepo) Kaydet(id uint64, metin string, v []byte) error {
 	// TODO
-	return ErrYapilmadi
+	// 1. Güvenlik kontrolü: Vektör 1536 bayt (384 tane float32 * 4 bayt) olmalı
+	if len(v) != vektorBoyut*4 {
+		return os.ErrInvalid
+	}
+
+	// 2. Yazma kilidini kapat: Ben yazarken kimse arama veya okuma yapıp karışıklık çıkarmasın
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	// 3. Idempotent kuralı: Aynı id zaten bizde varsa diske tekrar yazma, "tamam" (nil) dön
+	if _, var_ := d.ofset[id]; var_ { //Bu id defterde kayıtlı mı?
+		return nil
+	}
+
+	// 4. metin.dat paketini hazırla: [id: 8][uzunluk: 4][crc32: 4][metin]
+	metinBayt := []byte(metin) //Gelen yazıyı diske yazılabilir ham bayt dizisine çevirir.
+	crc := crc32.ChecksumIEEE(metinBayt) //metin.dat için boş bir bayt paketi oluşturur.
+
+	mKayit := make([]byte, metinBaslikBoy+len(metinBayt))
+	binary.LittleEndian.PutUint64(mKayit[0:8], id)
+	binary.LittleEndian.PutUint32(mKayit[8:12], uint32(len(metinBayt)))
+	binary.LittleEndian.PutUint32(mKayit[12:16], crc)
+	copy(mKayit[16:], metinBayt) //Metnin ham baytlarını kutunun 16. gözünden başlayıp sonuna kadar yapıştırır.
+
+	// 5. ÖNCE metin.dat sonuna yaz ve fsync ile diske kazı
+	mOfset, err := d.metinF.Seek(0, io.SeekEnd) //metin.dat dosyasının en sonuna gider ve bu yeni kaydın başlayacağı bayt adresini alır.
+	if err != nil {
+		return err
+	}
+	if _, err := d.metinF.Write(mKayit); err != nil { //metin paketini metin.dat dosyasının sonuna yaz
+		return err
+	}
+	if err := d.metinF.Sync(); err != nil {
+		return err
+	}
+
+	// 6. vektor.dat paketini hazırla: [id: 8][1536 bayt vektör]
+	vKayit := make([]byte, vektorKayitBoy) 
+	binary.LittleEndian.PutUint64(vKayit[0:8], id)
+	copy(vKayit[8:], v)
+
+	// 7. SONRA vektor.dat sonuna yaz ve fsync ile diske kazı
+	if _, err := d.vektorF.Write(vKayit); err != nil {
+		return err
+	}
+	if err := d.vektorF.Sync(); err != nil {
+		return err
+	}
+
+	// 8. Her iki dosya da diske kazındı; şimdi boyutu, fihristi ve mmap'i güncelle
+	d.vBoyut += vektorKayitBoy ///Bellekte tuttuğumuz vektor.dat boyut sayacını 1544 bayt artır
+	d.ofset[id] = mOfset
+	return d.yenidenEsle()
 }
 
 func (d *DiskDepo) Getir(id uint64) (string, bool, error) {
