@@ -128,12 +128,13 @@ func AcDiskDepo(klasor string) (*DiskDepo, error) {
 		if crc32.ChecksumIEEE(metinBayt) != beklenenCRC {
 			break // Bozuk kayıt, döngüden çık
 		}
-	}
+	
 
-	// Her şey sağlamsa: bu id'nin dosya içindeki başlangıç adresini fihriste yaz
-	d.ofset[id] = mOfset
-	// Sonraki kayıt için yer imini (16 + metin uzunluğu) kadar ileri kaydır
-	mOfset += int64(metinBaslikBoy) + int64(uzunluk)
+		// Her şey sağlamsa: bu id'nin dosya içindeki başlangıç adresini fihriste yaz
+		d.ofset[id] = mOfset
+		// Sonraki kayıt için yer imini (16 + metin uzunluğu) kadar ileri kaydır
+		mOfset += int64(metinBaslikBoy) + int64(uzunluk)
+	}
 	fi, err := metinF.Stat() //Bu metinF dosyasının şu anki bilgilerini (boyutunu vs.) ver" der (arka planda fstat sistem çağrısını yapar).
 	if err != nil {
 		d.Kapat()
@@ -267,20 +268,96 @@ func (d *DiskDepo) Kaydet(id uint64, metin string, v []byte) error {
 
 func (d *DiskDepo) Getir(id uint64) (string, bool, error) {
 	// TODO: id → ofset haritasından metin.dat'taki yeri bulunuz (pread kullanılabilir).
-	return "", false, ErrYapilmadi
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	// 1. Fihristten bu id'nin metin.dat içindeki başlangıç adresini bul
+	ofset, var_ := d.ofset[id]
+	if !var_ {
+		return "", false, nil
+	}
+
+	// 2. Önce 16 baytlık başlığı oku: [id: 8][uzunluk: 4][crc32: 4]
+	var baslik [metinBaslikBoy]byte
+	if _, err := d.metinF.ReadAt(baslik[:], ofset); err != nil { //ReadAt, arka planda Linux'un pread sistem çağrısını çalıştırır. 
+		return "", false, err									 //Normal Read() çağrısından farkı, dosya imlecini (Seek pozisyonunu) hiç yerinden oynatmamasıdır.
+	}
+	uzunluk := binary.LittleEndian.Uint32(baslik[8:12])
+
+	// 3. Başlığın hemen arkasından (ofset + 16) metnin kendisini oku
+	metinBayt := make([]byte, uzunluk) //Artık cümlenin tam olarak kaç bayt tuttuğunu bildiğimiz için tam o boyutta bir bayt dilimi ayırırız.
+	if _, err := d.metinF.ReadAt(metinBayt, ofset+metinBaslikBoy); err != nil {
+		return "", false, err
+	}
+
+	return string(metinBayt), true, nil
+
 }
 
 func (d *DiskDepo) Ara(sorgu []float32, k int) ([]vektor.Sonuc, error) {
 	// TODO
-	return nil, ErrYapilmadi
+	d.mu.RLock()         // Okuma kilidi al (aynı anda birden fazla arama çalışabilsin, yazma beklesin)
+	defer d.mu.RUnlock() // Fonksiyon nasıl biterse bitsin çıkarken kilidi otomatik aç
+
+	if len(d.esleme) == 0 || k <= 0 { // Depo boşsa veya geçersiz k geldiyse boş dön
+		return nil, nil
+	}
+
+	adet := len(d.esleme) / vektorKayitBoy   // Toplam kayıt sayısı (dosya boyu / 1544 bayt)
+	sonuclar := make([]vektor.Sonuc, 0, adet) // Skorları tutacağımız boş liste
+
+	for i := 0; i < adet; i++ {
+		off := i * vektorKayitBoy                                          // i. kaydın mmap içindeki başlangıç baytı
+		id := binary.LittleEndian.Uint64(d.esleme[off : off+8])            // İlk 8 bayttan kayıt ID'sini oku
+		v := unsafe.Slice((*float32)(unsafe.Pointer(&d.esleme[off+8])), vektorBoyut) // Kopyalamadan 384 float32 vektörü gör
+		sonuclar = append(sonuclar, vektor.Sonuc{
+			ID:   id,
+			Skor: vektor.IcCarpim(sorgu, v), // Sorgu vektörüyle iç çarpım (benzerlik) hesapla
+		})
+	}
+
+	return vektor.EnIyiK(sonuclar, k), nil // En yüksek skorlu ilk k sonucu seçip döndür
 }
 
 func (d *DiskDepo) Sayi() int {
 	// TODO
-	return 0
+	d.mu.RLock() //d.ofset haritasını okurken başka bir işlem Kaydet ile haritaya yeni eleman eklemeye çalışırsa Go çökme hatası (concurrent map read and map write) verir. Okuma kilidi bu çakışmayı önler.
+	defer d.mu.RUnlock()
+	return len(d.ofset)
 }
 
 func (d *DiskDepo) Kapat() error {
 	// TODO: munmap, close
+	d.mu.Lock() //Kapatma işlemi yaparken başka hiçbir işlemin (Getir, Kaydet, Ara) okuma veya yazma yapmaması için tam kilit (yazma kilidi) alır
+	defer d.mu.Unlock()
+
+	if d.esleme != nil { //mmap ile belleğe bağlanan alan Go'nun çöp toplayıcısı (GC) tarafından değil, doğrudan Linux çekirdeği tarafından yönetilir.
+		_ = syscall.Munmap(d.esleme)
+		d.esleme = nil
+	}
+	if d.metinF != nil { 
+		_ = d.metinF.Close() //Açık olan iki dosya tanımlayıcısını (fd) kapatıp işletim sistemine geri verir
+		d.metinF = nil
+	}
+	if d.vektorF != nil {
+		_ = d.vektorF.Close()
+		d.vektorF = nil
+	}
+	return nil
+}
+
+func (d *DiskDepo) yenidenEsle() error {
+	if d.esleme != nil {
+		_ = syscall.Munmap(d.esleme)
+		d.esleme = nil
+	}
+	if d.vBoyut == 0 {
+		return nil
+	}
+	b, err := syscall.Mmap(int(d.vektorF.Fd()), 0, int(d.vBoyut), syscall.PROT_READ, syscall.MAP_SHARED)
+	if err != nil {
+		return err
+	}
+	d.esleme = b
 	return nil
 }
