@@ -369,8 +369,8 @@ Test ortamı ve ayarlar: `gorev-b-shard` dalı (`1cbc263`), `KOPYA=2`, `YERLESIM
 | Üye | Rol | Sorumlu Olduğu Dosyalar |
 | --- | --- | --- |
 | Sıla Tekeoğlu | Görev A — Kalıcı Disk Deposu & mmap,Ölçüm| `dugum/disk.go`, `README.md` |
-
+| --- | --- | --- |
 | Nisa Nur Sinkaya | Görev B — Shard Koordinasyonu & Katalog | `koordinator/yerlesim.go`, `README.md` |
-
+| --- | --- | --- |
 | Meryem Kazan | Test & Çok Makineli Kurulum | `scripts/cokme-testi.sh`, `README.md` |
 
