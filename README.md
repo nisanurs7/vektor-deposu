@@ -354,6 +354,15 @@ futex sürenin %77'sini gösterir, ancak bu süre tüm iş parçacıklarının t
 
 **4. Test Sonuçları**
 
+Test ortamı ve ayarlar: `gorev-b-shard` dalı (`1cbc263`), `KOPYA=2`, `YERLESIM=shard`, `DUGUM_SAYISI=5`, `DEPO=bellek`, `EMBEDDER=sahte-embedder` (Tarih: 27 Aralık 2026).
+
+| Test | Senaryo / Kurulum | Ölçüm / Detay | Sonuç |
+| --- | --- | --- | --- |
+| **T1** | 10.000 `ADD` ve yük dengesi (5 düğüm, `KOPYA=2`) | 10.000 OK / 0 ERROR (21,58 sn). Düğüm dağılımı: `3906 / 4063 / 4063 / 4062 / 3906` (ortalama 4000, hedef aralık 3200–4800, aralık dışı: 0). | **GEÇTİ** |
+| **T2** | `vektor-deposu-dugum-3` üzerine `kill -9` | Öncesi ve sonrası 20 `ASK` (200 satır) sonucu **aynı**. Düğüm ölüyken 10.000 `GET` (10.000 cevap, 0 hatalı). | **GEÇTİ** |
+| **T4** | Koordinatör `kill -9` ve yeniden başlatma | 5.000 `ADD` (9,88 sn) sonrası kapatıp açma: 5.000 kayıt katalogdan eksiksiz geri yüklendi (`1952 / 2031 / 2032 / 2032 / 1953`), 5.000/5.000 `GET` başarılı. Eski `id` denemesi `ERROR VAR` döndürdü, yeni kayıt başarıyla eklendi. | **GEÇTİ** |
+| **T5** | Tek düğüm (`dugum-1`), sıcak önbellek | 1.000.000 vektör (~1,5 GB), süre: **0,386 sn**, page fault: minor 754 / major 0. | **GEÇTİ (< 2 sn)** |
+
 
 
 **5. İş Bölümü**
