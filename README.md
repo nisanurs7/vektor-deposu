@@ -266,10 +266,20 @@ Grup Üyeleri
 
 1. Mimari ve Tasarım Kararları
 
-Shard haritası ve yerleşim stratejisi
+### Shard Koordinasyonu ve Katalog (`koordinator/yerlesim.go`)
 
-Katalog biçimi
+**Shard haritası ve yerleşim stratejisi (`ShardYerlesim`):**
+- Veri alanı sabit `shardSayisi = 64` parçaya bölünür. Gelen her kayıt `shard = id % 64` ve `baslangic = shard % len(canlilar)` formülüyle kümedeki canlı düğümlere dağıtılır; aday düğüm listesi `baslangic` indeksinden dairesel (round-robin) olarak oluşturulur.
+- `Ekle` sırasında ilk `R` (`kopya`) aday düğüme `Kaydet` istekleri goroutine'lerle **paralel** gönderilir (zaman aşımı `3 sn`). Başarısız olan olursa kalan yedek canlı düğümler sırayla denenir. `R` onay toplanamazsa `ErrYetersizKopya` döndürülür.
+- **Eşzamanlılık ve tutarlılık:** `katalog` ve `islemde` haritaları `sync.RWMutex` ile korunur. Aynı `id` için eşzamanlı iki `Ekle` isteğinden yalnızca biri `islemde` kontrolü sayesinde ilerler; diğeri `ErrVar` alır.
+- **Okuma (`Getir`):** İlgili `id`'nin kopya listesinde önce **canlı** düğümler, ardından diğerleri `1 sn` zaman aşımıyla sırayla denenir. Kayıt katalogda yoksa `ErrBulunamadi`, hiçbir kopya yanıt vermezse `ErrErisilemez` döner.
+- **Arama (`Sor`):** Tüm canlı düğümlere `Ara` istekleri **paralel** gönderilir (zaman aşımı `2 sn`). Dönen sonuçlar birleştirilir, `id` bazlı tekilleştirilir, **katalogda olmayan kayıtlar elenir** ve `vektor.EnIyiK` ile en iyi `k` sonuç döndürülür.
 
+**Katalog biçimi (`katalog.log`):**
+- Yalnızca sona ekleme (append-only) yöntemiyle `VERI/katalog.log` dosyasına yazılır. Sayılar **little-endian** biçimindedir.
+- Kayıt yapısı: `[id: 8][n: 4][dugumID_1..n: n × 4][crc32: 4]`
+- **Yazma (`katalogYaz`):** Kayıt `R` düğüm onaylandıktan sonra `WriteAt` ile dosya sonuna eklenir ve `Sync()` (`fsync`) ile diske sabitlenir; ancak bundan sonra bellekteki `katalog` haritasına eklenir ve istemciye başarı döndürülür.
+- **Çökme kurtarma (`katalogYukle`):** Koordinatör yeniden başlatıldığında `katalog.log` baştan taranır ve IEEE CRC32 doğrulanır. İlk yarım veya bozuk kayıtta okuma durur, dosya `Truncate` ile son geçerli ofsete kesilip `Sync()` edilir.
 
 ### Kalıcı Disk Deposu (`dugum/disk.go`)
 **Depolama biçimi**
@@ -346,10 +356,9 @@ futex sürenin %77'sini gösterir, ancak bu süre tüm iş parçacıklarının t
 
 
 
-
 **5. İş Bölümü**
 | Üye | Rol | Sorumlu Olduğu Dosyalar |
-
+| --- | --- | --- |
 | Sıla Tekeoğlu | Görev A — Kalıcı Disk Deposu & mmap,Ölçüm| `dugum/disk.go`, `README.md` |
 
 | Nisa Nur Sinkaya | Görev B — Shard Koordinasyonu & Katalog | `koordinator/yerlesim.go`, `README.md` |
