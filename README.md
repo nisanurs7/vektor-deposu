@@ -261,3 +261,98 @@ Grup Üyeleri
 1-Sıla Tekeoğlu 24060823
 2-Nisa Nur Sinkaya 24060416
 3-Meryem Kazan 24060397
+
+**Vektör Deposu**
+
+1. Mimari ve Tasarım Kararları
+
+Shard haritası ve yerleşim stratejisi
+
+Katalog biçimi
+
+
+### Kalıcı Disk Deposu (`dugum/disk.go`)
+**Depolama biçimi**
+metin.dat: [id: 8][uzunluk: 4][crc32: 4][metin]
+vektor.dat: [id: 8][384 × float32], sabit 1544 bayt
+Sayılar little-endian. Önce metin.dat yazılıp fsync edilir, sonra vektor.dat. 
+**Yazma (`Kaydet`):**
+- Kayıt önce `metin.dat` sonuna eklenip `fsync` edilir, ardından `vektor.dat` sonuna eklenip `fsync` edilir.
+- İşlem *idempotent*'tir: kayıtlı bir `id` yeniden gelirse diske hiçbir şey yazılmaz.
+- Yazmadan sonra `vektor.dat` yeni boyutuyla yeniden `mmap` edilir.
+**Çökme kurtarma (`AcDiskDepo`):**
+- `metin.dat` baştan taranır ve CRC32 doğrulanır; ilk yarım veya bozuk kayıttan itibaren dosya `ftruncate` ile kesilip `fsync` edilir.
+- `vektor.dat` boyutu 1544'ün katı değilse sondaki yarım kayıt kesilir.
+- Vektörü olmayan metin kayıtları bellekteki haritadan çıkarılır.
+- Bilinen sınırlılık: metni olmayan vektör kayıtları dosyada kalır ve `Ara` sonuçlarında görünebilir.
+**Okuma ve arama:**
+- `Getir`, konumu `id -> ofset` haritasından bulur ve `ReadAt` (`pread`) ile okur; dosya imleci değişmez.
+- `Ara`, `mmap` (`PROT_READ`, `MAP_SHARED`) ile eşlenen `vektor.dat` üzerinde `unsafe.Slice` kullanarak veriyi kopyalamadan iç çarpım hesaplar.
+**Sayım ve kapanış:** `Sayi` kayıt sayısını döner. `Kapat`, `Munmap` ile eşlemeyi kaldırır ve dosyaları kapatır.
+
+**2. Kurulum ve Çalıştırma**
+Gereksinimler: Linux veya WSL2, Go.
+
+
+**3. Ölçümler**
+Ortam: WSL2 (Ubuntu), 7,6 GiB RAM, proje Linux dosya sisteminde.
+
+### M1: 1.000.000 Vektörde ASK 10 Süresi (read ve mmap)
+Ölçüm, düğümün Ara fonksiyonuyla değil, aynı dosya formatını kullanan ayrı bir programla (test/m1/main.go) yapıldı. Süreye dosyayı okuma veya eşleme ile tek bir ASK 10 taraması dahildir.
+
+Sonuçlar
+Önbellek | Yöntem | Denemeler (sn) | Ortalama(sn) | minpflt | majpflt
+Sıcak  |read |4,70/ 2,00/ 1,18/ 1,17/ 1,01 |1,18 |377.618–377.667 | 0
+Sıcak  |mmap |0,26/ 0,32/ 0,27/ 0,28/ 0,26 |0,27 |1.152–1.590  | 0
+Soğuk  |read |4,18/ 1,33/ 1,06   | 1,33  |377.622–377.631 | 0
+Soğuk  |mmap |1,36 / 0,65 / 0,88 |0,88   |1.153–1.159   | 0–1
+
+*Yorum*
+Sıcak önbellekte mmap, read'den yaklaşık 4 kat hızlıdır.
+read yönteminde dosya boyutunda yeni bir tampon ayrılır ve veri oraya kopyalanır. Yaklaşık 377 bin minor page fault bu tampondaki 4 KiB'lık sayfa sayısıyla uyumludur.
+mmap yönteminde kopyalama yoktur. Çekirdek bir page fault sırasında birden çok sayfayı eşleyebildiği için minor fault sayısı çok daha düşüktür.
+mmap soğuk önbellekte yaklaşık 3 kat yavaşlamıştır. read için sıcak ve soğuk arasındaki fark, denemeler arasındaki dalgalanmaya göre küçüktür.
+fincore ile yapılan bir kontrolde dosya, drop_caches sonrasında 0B, mmap ölçümünden sonra 1,4G olarak görünmüştür. Buna rağmen majpflt 0–1 kalmıştır. Çekirdeğin önden okuması (readahead) olası bir açıklamadır, ancak doğrulanmamıştır.
+
+
+### M2: fsync Açık ve Kapalı Kaydet Hızı (1.000 kayıt)*
+Gerçek DiskDepo.Kaydet ölçüldü (dugum/m2_test.go).
+Durum        |   Deneme 1   |   Deneme 2   |   Deneme 3   | Medyan
+fsync kapalı |4,1 ms (242.232/sn)|7,6 ms (131.862/sn)|7,9 ms (125.804/sn)|7,6 ms (131.862/sn)
+fsync açık   |12,24 sn (82/sn)   |15,08 sn (66/sn)   |40,95 sn (24/sn)   |15,08 sn (66/sn)
+
+*Yorum*
+fsync kapalıyken write veriyi page cache'e yazıp döner. fsync açıkken her kayıtta iki dosyanın diske yazılması beklenir; medyana göre yaklaşık 2.000 kat yavaştır. 
+fsync'siz sürüm kabul edilemez: istemciye OK döndükten sonra elektrik kesilirse veya işletim sistemi çökerse kayıtlar kaybolabilir. Teslim edilen kodda fsync varsayılan olarak açıktır.
+
+### M3: strace (1.000 Kaydet, 100 Ara)*
+İstekleri test/m3/main.go gönderdi.
+
+Sistem çağrısı | Sayı  | Neden
+fsync          |2.000  |Kayıt başına metin.dat ve vektor.dat
+write          |4.294  |Dosya yazmaları (yaklaşık 2.000), kalanı ağırlıkla ağ yanıtları ve loglar
+read           |4.582 (2.262 hata) |Ağdan okuma; hatalar büyük olasılıkla EAGAIN
+lseek          |1.002  |Kaydet içindeki Seek ve açılış
+mmap / munmap  |1.072 / 1.010 |Her kayıttan sonra vektor.dat yeniden eşlenir; mmap sayısına Go çalışma zamanı da dahildir
+pread64        |49     |Ara metin okumaz; vektörlere eşlenen bellekten erişir
+futex          |8.766  |Go çalışma zamanının iş parçacığı eşgüdümü
+nanosleep      |18.376 |Go çalışma zamanının beklemeleri
+epoll_pwait    |5.620  |Ağ olaylarını bekleme
+tgkill, getpid, rt_sigreturn |yaklaşık 362 |Büyük olasılıkla goroutine kesme sinyalleri
+
+futex sürenin %77'sini gösterir, ancak bu süre tüm iş parçacıklarının toplamıdır ve büyük kısmı bekleme olabilir.
+
+**4. Test Sonuçları**
+
+
+
+
+**5. İş Bölümü**
+| Üye | Rol | Sorumlu Olduğu Dosyalar |
+
+| Sıla Tekeoğlu | Görev A — Kalıcı Disk Deposu & mmap,Ölçüm| `dugum/disk.go`, `README.md` |
+
+| Nisa Nur Sinkaya | Görev B — Shard Koordinasyonu & Katalog | `koordinator/yerlesim.go`, `README.md` |
+
+| Meryem Kazan | Test & Çok Makineli Kurulum | `scripts/cokme-testi.sh`, `README.md` |
+
